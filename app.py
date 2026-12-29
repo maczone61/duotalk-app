@@ -156,33 +156,45 @@ with btn3:
         st.rerun()
 
 if st.session_state.active_topic:
-    status = "Running (hands-free)" if (st.session_state.running and st.session_state.auto_continue) else ("Stopped" if not st.session_state.running else "One turn")
+    status = (
+        "Running (hands-free)"
+        if (st.session_state.running and st.session_state.auto_continue)
+        else ("Stopped" if not st.session_state.running else "One turn")
+    )
     st.info(f"**Status:** {status}  |  **Language:** {language}  |  **Topic:** {st.session_state.active_topic}")
 
-# --- Audio & LLM Helpers ---
-async def synthesize_mp3_bytes(text: str, voice_id: str, retries: int = 2) -> bytes:
+# --- Cached Client & Helpers ---
+@st.cache_resource
+def get_gemini_client() -> genai.Client:
+    return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+
+async def synthesize_mp3_bytes(text: str, voice_id: str, retries: int = 1, timeout_sec: float = 6.0) -> bytes:
     last_err = None
     for attempt in range(retries + 1):
         try:
-            communicate = edge_tts.Communicate(text, voice_id)
-            chunks = []
-            async for chunk in communicate.stream():
-                if chunk["type"] == "audio":
-                    chunks.append(chunk["data"])
-            if chunks:
+            async def _run():
+                communicate = edge_tts.Communicate(text, voice_id)
+                chunks = []
+                async for chunk in communicate.stream():
+                    if chunk["type"] == "audio":
+                        chunks.append(chunk["data"])
+                if not chunks:
+                    raise RuntimeError("No audio chunks returned by edge-tts")
                 return b"".join(chunks)
-            raise RuntimeError("No audio chunks returned by edge-tts")
+
+            return await asyncio.wait_for(_run(), timeout=timeout_sec)
         except Exception as exc:
             last_err = exc
             if attempt < retries:
-                await asyncio.sleep(1.5 * (attempt + 1))
+                await asyncio.sleep(0.6)
     raise last_err
 
 
 def generate_next_turn(speaker_name: str, speaker_role: str, other_name: str) -> str:
-    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+    client = get_gemini_client()
     recent_lines = "\n".join(
-        f"{item['speaker']}: {item['text']}" for item in st.session_state.history[-10:]
+        f"{item['speaker']}: {item['text']}" for item in st.session_state.history[-6:]
     )
     if not recent_lines:
         recent_lines = "(Open the conversation naturally.)"
@@ -195,7 +207,7 @@ Topic: {st.session_state.active_topic}{nudge_clause}
 Recent turns:
 {recent_lines}
 
-Respond strictly in {lang_cfg["prompt_lang"]} as {speaker_name} in 2 to 3 short, natural spoken sentences.
+Respond strictly in {lang_cfg["prompt_lang"]} as {speaker_name} in 1 to 2 short, natural spoken sentences.
 No stage directions, no bullet points, no markdown, and do not prefix your name."""
 
     response = client.models.generate_content(
@@ -366,7 +378,7 @@ if st.session_state.running:
             tts_error = None
             if voice_mode != "Phone Voice only":
                 try:
-                    mp3_bytes = asyncio.run(synthesize_mp3_bytes(reply, voice_id, retries=2))
+                    mp3_bytes = asyncio.run(synthesize_mp3_bytes(reply, voice_id, retries=1, timeout_sec=6.0))
                 except Exception as exc:
                     tts_error = exc
 
