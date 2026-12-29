@@ -11,7 +11,7 @@ from google.genai import types
 # --- Page Setup ---
 st.set_page_config(page_title="DuoTalk Live", page_icon="🎙️", layout="centered")
 st.title("🎙️ DuoTalk Live")
-st.caption("Two AI speakers having a spoken conversation in English or Bengali.")
+st.caption("Two AI speakers having a continuous spoken conversation in English or Bengali.")
 
 # --- Language & Voice Presets ---
 LANGUAGE_CONFIG = {
@@ -67,21 +67,23 @@ VOICE_MODES = [
 # --- Session State Initialization ---
 for key, default in {
     "running": False,
+    "auto_continue": True,
+    "auto_turns_done": 0,
     "history": [],
     "next_speaker": "A",
     "active_topic": "",
     "last_language": "English",
+    "turn_seq": 0,
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
-# --- Language Selector (Top-Level) ---
+# --- Language Selector ---
 language = st.selectbox(
     "Conversation Language / ভাষার নির্বাচন",
     list(LANGUAGE_CONFIG.keys()),
     index=0 if st.session_state.last_language == "English" else 1,
 )
-
 lang_cfg = LANGUAGE_CONFIG[language]
 voice_labels = list(lang_cfg["voices"].keys())
 
@@ -90,10 +92,22 @@ if language != st.session_state.last_language:
     st.session_state.running = False
     st.session_state.active_topic = ""
     st.session_state.next_speaker = "A"
+    st.session_state.auto_turns_done = 0
 
 # --- Settings Panel ---
-with st.expander("⚙️ Speakers & Topic Settings", expanded=not st.session_state.running):
+with st.expander("⚙️ Speakers, Auto-Loop & Topic Settings", expanded=not st.session_state.running):
     voice_mode = st.selectbox("Voice Engine", VOICE_MODES, index=0)
+    auto_continue = st.checkbox(
+        "Hands-free Auto-Continue (best-effort after audio ends)",
+        value=st.session_state.auto_continue,
+    )
+    st.session_state.auto_continue = auto_continue
+
+    c_pause, c_cap = st.columns(2)
+    with c_pause:
+        pause_sec = st.slider("Pause between speakers (sec)", 0, 5, 1)
+    with c_cap:
+        max_auto_turns = st.number_input("Safety turn cap (0 = unlimited)", min_value=0, max_value=500, value=60, step=10)
 
     col1, col2 = st.columns(2)
     with col1:
@@ -118,13 +132,14 @@ with st.expander("⚙️ Speakers & Topic Settings", expanded=not st.session_sta
 # --- Controls ---
 btn1, btn2, btn3 = st.columns(3)
 with btn1:
-    if st.button("▶️ Start / Next Turn", use_container_width=True, type="primary"):
+    if st.button("▶️ Start / Next", use_container_width=True, type="primary"):
         if not st.session_state.active_topic:
             st.session_state.active_topic = (
                 topic_input.strip()
                 if topic_input.strip()
                 else random.choice(lang_cfg["surprise_topics"])
             )
+        st.session_state.auto_turns_done = 0
         st.session_state.running = True
         st.rerun()
 with btn2:
@@ -137,10 +152,12 @@ with btn3:
         st.session_state.history = []
         st.session_state.next_speaker = "A"
         st.session_state.active_topic = ""
+        st.session_state.auto_turns_done = 0
         st.rerun()
 
 if st.session_state.active_topic:
-    st.info(f"**Language:** {language}  |  **Topic:** {st.session_state.active_topic}")
+    status = "Running (hands-free)" if (st.session_state.running and st.session_state.auto_continue) else ("Stopped" if not st.session_state.running else "One turn")
+    st.info(f"**Status:** {status}  |  **Language:** {language}  |  **Topic:** {st.session_state.active_topic}")
 
 # --- Audio & LLM Helpers ---
 async def synthesize_mp3_bytes(text: str, voice_id: str, retries: int = 2) -> bytes:
@@ -164,7 +181,6 @@ async def synthesize_mp3_bytes(text: str, voice_id: str, retries: int = 2) -> by
 
 def generate_next_turn(speaker_name: str, speaker_role: str, other_name: str) -> str:
     client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
-
     recent_lines = "\n".join(
         f"{item['speaker']}: {item['text']}" for item in st.session_state.history[-10:]
     )
@@ -172,7 +188,6 @@ def generate_next_turn(speaker_name: str, speaker_role: str, other_name: str) ->
         recent_lines = "(Open the conversation naturally.)"
 
     nudge_clause = f"\nListener nudge: {nudge_input.strip()}" if nudge_input.strip() else ""
-
     prompt = f"""You are {speaker_name} ({speaker_role}).
 You are having a natural spoken dialogue with {other_name} in {lang_cfg["prompt_lang"]}.
 Topic: {st.session_state.active_topic}{nudge_clause}
@@ -191,6 +206,67 @@ No stage directions, no bullet points, no markdown, and do not prefix your name.
     return response.text.strip()
 
 
+def trigger_next_turn_js(delay_ms: int, auto_click: bool, seq: int):
+    """Best-effort hands-free trigger after audio finishes + Wake Lock."""
+    auto_flag = "true" if auto_click else "false"
+    html = f"""
+    <div id="loop-status-{seq}" style="font-size:12px;color:#475569;margin-top:4px;"></div>
+    <script>
+    (async function() {{
+        if ('wakeLock' in navigator) {{
+            try {{ await navigator.wakeLock.request('screen'); }} catch (e) {{}}
+        }}
+        const statusEl = document.getElementById('loop-status-{seq}');
+        const autoClick = {auto_flag};
+        const delayMs = {delay_ms};
+
+        function findAudio() {{
+            try {{
+                const doc = window.parent.document;
+                const audios = doc.querySelectorAll('audio');
+                return audios.length ? audios[audios.length - 1] : null;
+            }} catch (e) {{
+                return null;
+            }}
+        }}
+
+        function clickStartNext() {{
+            try {{
+                const doc = window.parent.document;
+                const buttons = Array.from(doc.querySelectorAll('button'));
+                const target = buttons.find(b => b.innerText && b.innerText.includes('Start / Next'));
+                if (target) {{
+                    target.click();
+                    return true;
+                }}
+            }} catch (e) {{}}
+            return false;
+        }}
+
+        if (!autoClick) return;
+
+        const audio = findAudio();
+        const scheduleNext = () => {{
+            if (statusEl) statusEl.textContent = 'Next speaker queued...';
+            setTimeout(() => {{
+                if (!clickStartNext() && statusEl) {{
+                    statusEl.textContent = 'Browser blocked auto-click; tap Start / Next to continue.';
+                }}
+            }}, delayMs);
+        }};
+
+        if (audio) {{
+            audio.addEventListener('ended', scheduleNext, {{ once: true }});
+            audio.addEventListener('error', scheduleNext, {{ once: true }});
+        }} else {{
+            scheduleNext();
+        }}
+    }})();
+    </script>
+    """
+    components.html(html, height=28)
+
+
 def render_audio_player(mp3_bytes: bytes):
     b64 = base64.b64encode(mp3_bytes).decode()
     html = f"""
@@ -198,24 +274,32 @@ def render_audio_player(mp3_bytes: bytes):
         <source src="data:audio/mp3;base64,{b64}" type="audio/mp3">
     </audio>
     """
-    components.html(html, height=70)
+    components.html(html, height=65)
 
 
-def render_browser_tts_fallback(text: str, lang_code: str, role_slot: str, label: str = "🔊 Play with Phone Voice"):
+def render_browser_tts_fallback(text: str, lang_code: str, role_slot: str, seq: int, auto_speak: bool, delay_ms: int, label: str):
     payload_text = json.dumps(text)
     payload_lang = json.dumps(lang_code)
     pitch = 0.92 if role_slot == "A" else 1.15
     voice_pick = "0" if role_slot == "A" else "matching.length - 1"
+    auto_flag = "true" if auto_speak else "false"
     html = f"""
-    <button onclick="speakLine()" style="width:100%;padding:10px;border-radius:8px;border:1px solid #cbd5e1;background:#f8fafc;font-size:15px;cursor:pointer;">
+    <button id="btn-{seq}" onclick="speakLine(true)" style="width:100%;padding:10px;border-radius:8px;border:1px solid #cbd5e1;background:#f8fafc;font-size:15px;cursor:pointer;">
         {label}
     </button>
+    <div id="tts-status-{seq}" style="font-size:12px;color:#475569;margin-top:4px;"></div>
     <script>
-    function speakLine() {{
-        if (!('speechSynthesis' in window)) {{
-            alert('Phone voice synthesis is not supported in this browser.');
-            return;
-        }}
+    function clickStartNext() {{
+        try {{
+            const doc = window.parent.document;
+            const buttons = Array.from(doc.querySelectorAll('button'));
+            const target = buttons.find(b => b.innerText && b.innerText.includes('Start / Next'));
+            if (target) {{ target.click(); return true; }}
+        }} catch (e) {{}}
+        return false;
+    }}
+    function speakLine(manual) {{
+        if (!('speechSynthesis' in window)) return;
         window.speechSynthesis.cancel();
         const utter = new SpeechSynthesisUtterance({payload_text});
         utter.lang = {payload_lang};
@@ -224,18 +308,29 @@ def render_browser_tts_fallback(text: str, lang_code: str, role_slot: str, label
         const voices = window.speechSynthesis.getVoices();
         const prefix = {payload_lang}.slice(0, 2).toLowerCase();
         const matching = voices.filter(v => (v.lang || '').toLowerCase().startsWith(prefix));
-        if (matching.length > 0) {{
-            utter.voice = matching[{voice_pick}];
-        }}
+        if (matching.length > 0) utter.voice = matching[{voice_pick}];
+        utter.onend = () => {{
+            if ({auto_flag}) {{
+                setTimeout(() => {{
+                    if (!clickStartNext()) {{
+                        const el = document.getElementById('tts-status-{seq}');
+                        if (el) el.textContent = 'Tap Start / Next to continue.';
+                    }}
+                }}, {delay_ms});
+            }}
+        }};
         window.speechSynthesis.speak(utter);
+    }}
+    if ({auto_flag}) {{
+        setTimeout(() => speakLine(false), 250);
     }}
     </script>
     """
-    components.html(html, height=62)
+    components.html(html, height=84)
 
 
-# --- Transcript ---
-for msg in st.session_state.history:
+# --- Transcript (show last 30 turns to keep mobile UI fast) ---
+for msg in st.session_state.history[-30:]:
     role_slot = msg.get("role_slot", "A")
     avatar = "🧑" if role_slot == "A" else "👩"
     with st.chat_message(msg["speaker"], avatar=avatar):
@@ -246,15 +341,16 @@ if st.session_state.running:
     if "GEMINI_API_KEY" not in st.secrets:
         st.error("Add GEMINI_API_KEY in Streamlit Community Cloud Secrets.")
         st.session_state.running = False
+    elif max_auto_turns > 0 and st.session_state.auto_turns_done >= max_auto_turns:
+        st.warning(f"Reached safety cap ({max_auto_turns} turns). Tap Start / Next to run another batch.")
+        st.session_state.running = False
     else:
         if st.session_state.next_speaker == "A":
-            role_slot = "A"
-            speaker_name, speaker_role, other_name = name_a, role_a, name_b
+            role_slot, speaker_name, speaker_role, other_name = "A", name_a, role_a, name_b
             voice_id = lang_cfg["voices"][voice_a_label]
             next_turn = "B"
         else:
-            role_slot = "B"
-            speaker_name, speaker_role, other_name = name_b, role_b, name_a
+            role_slot, speaker_name, speaker_role, other_name = "B", name_b, role_b, name_a
             voice_id = lang_cfg["voices"][voice_b_label]
             next_turn = "A"
 
@@ -274,39 +370,45 @@ if st.session_state.running:
                 except Exception as exc:
                     tts_error = exc
 
-        st.session_state.history.append({
-            "speaker": speaker_name,
-            "role_slot": role_slot,
-            "text": reply,
-        })
+        st.session_state.history.append({"speaker": speaker_name, "role_slot": role_slot, "text": reply})
         st.session_state.next_speaker = next_turn
+        st.session_state.auto_turns_done += 1
+        st.session_state.turn_seq += 1
+        seq = st.session_state.turn_seq
 
         avatar = "🧑" if role_slot == "A" else "👩"
         with st.chat_message(speaker_name, avatar=avatar):
             st.markdown(f"**{speaker_name}:** {reply}")
 
+        should_chain = st.session_state.auto_continue and (
+            max_auto_turns == 0 or st.session_state.auto_turns_done < max_auto_turns
+        )
+
         if mp3_bytes:
             render_audio_player(mp3_bytes)
+            trigger_next_turn_js(int(pause_sec * 1000), should_chain, seq)
         elif voice_mode == "Edge TTS only":
             st.warning(f"Edge TTS failed: {tts_error}")
+            trigger_next_turn_js(int(pause_sec * 1000) + 1500, should_chain, seq)
         else:
             if tts_error is not None:
-                st.caption("Edge TTS was unavailable on the server; tap below to hear with your phone's voice.")
+                st.caption("Edge TTS was unavailable on the server; using phone voice fallback.")
             render_browser_tts_fallback(
                 reply,
                 lang_cfg["speech_lang"],
                 role_slot,
+                seq=seq,
+                auto_speak=should_chain,
+                delay_ms=int(pause_sec * 1000),
                 label=f"🔊 Play {speaker_name} with Phone Voice",
             )
 
-        st.caption("Tap **Start / Next Turn** for the next reply (keeps Android Chrome autoplay reliable).")
+        # Pause Python rerun loop; JS attempts to click Start / Next after audio ends
         st.session_state.running = False
 
 # --- Export Transcript ---
 if st.session_state.history:
-    transcript_text = "\n\n".join(
-        f"{m['speaker']}: {m['text']}" for m in st.session_state.history
-    )
+    transcript_text = "\n\n".join(f"{m['speaker']}: {m['text']}" for m in st.session_state.history)
     st.download_button(
         "⬇️ Download Transcript (.txt)",
         data=transcript_text,
