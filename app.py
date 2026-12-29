@@ -96,7 +96,7 @@ if language != st.session_state.last_language:
 
 # --- Settings Panel ---
 with st.expander("⚙️ Speakers, Auto-Loop & Topic Settings", expanded=not st.session_state.running):
-    voice_mode = st.selectbox("Voice Engine", VOICE_MODES, index=0)
+    voice_mode = st.selectbox("Voice Engine", VOICE_MODES, index=2)
     auto_continue = st.checkbox(
         "Hands-free Auto-Continue (best-effort after audio ends)",
         value=st.session_state.auto_continue,
