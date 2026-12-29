@@ -67,7 +67,7 @@ VOICE_MODES = [
 # --- Session State Initialization ---
 for key, default in {
     "running": False,
-    "history": [],  # list of {"speaker": str, "role_slot": "A"|"B", "text": str}
+    "history": [],
     "next_speaker": "A",
     "active_topic": "",
     "last_language": "English",
@@ -85,7 +85,6 @@ language = st.selectbox(
 lang_cfg = LANGUAGE_CONFIG[language]
 voice_labels = list(lang_cfg["voices"].keys())
 
-# Reset speaker defaults only when switching languages mid-session
 if language != st.session_state.last_language:
     st.session_state.last_language = language
     st.session_state.running = False
@@ -201,6 +200,7 @@ def render_audio_player(mp3_bytes: bytes):
     """
     components.html(html, height=70)
 
+
 def render_browser_tts_fallback(text: str, lang_code: str, role_slot: str, label: str = "🔊 Play with Phone Voice"):
     payload_text = json.dumps(text)
     payload_lang = json.dumps(lang_code)
@@ -226,38 +226,6 @@ def render_browser_tts_fallback(text: str, lang_code: str, role_slot: str, label
         const matching = voices.filter(v => (v.lang || '').toLowerCase().startsWith(prefix));
         if (matching.length > 0) {{
             utter.voice = matching[{voice_pick}];
-        }}
-        window.speechSynthesis.speak(utter);
-    }}
-    </script>
-    """
-    components.html(html, height=62)
-
-def render_browser_tts_fallback(text: str, lang_code: str, role_slot: str, label: str = "🔊 Play with Phone Voice"):
-    payload_text = json.dumps(text)
-    payload_lang = json.dumps(lang_code)
-    pitch = 0.92 if role_slot == "A" else 1.15
-    html = f"""
-    <button onclick="speakLine()" style="width:100%;padding:10px;border-radius:8px;border:1px solid #cbd5e1;background:#f8fafc;font-size:15px;cursor:pointer;">
-        {label}
-    </button>
-    <script>
-    function speakLine() {{
-        if (!('speechSynthesis' in window)) {{
-            alert('Phone voice synthesis is not supported in this browser.');
-            return;
-        }}
-        window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance({payload_text});
-        utter.lang = {payload_lang};
-        utter.pitch = {pitch};
-        utter.rate = 0.98;
-        const voices = window.speechSynthesis.getVoices();
-        const prefix = {payload_lang}.slice(0, 2).toLowerCase();
-        const matching = voices.filter(v => (v.lang || '').toLowerCase().startsWith(prefix));
-        if (matching.length > 0) {{
-            const idx = {'A' == role_slot ? 0 : min_index(len_placeholder := 1)};
-            utter.voice = matching[{0 if role_slot == 'A' else -1}];
         }}
         window.speechSynthesis.speak(utter);
     }}
